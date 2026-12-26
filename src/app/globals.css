@@ -1,0 +1,158 @@
+@import "tailwindcss";
+
+@theme inline {
+  /* Core Editorial Warm Palette */
+  --color-canvas: #faf8f4;
+  --color-surface: #ffffff;
+  --color-sand: #f2eee6;
+  --color-border: #e5dfd3;
+  --color-ink: #1a1815;
+  --color-muted: #665f55;
+
+  /* Signature Accents */
+  --color-obsidian: #171614;
+  --color-terracotta: #c45d3a;
+  --color-terracotta-dark: #a64a2b;
+  --color-sage: #1f5e51;
+  --color-sage-soft: #e7f0ed;
+  --color-brass: #b8873d;
+  --color-brass-soft: #f6eedf;
+
+  /* Harmonized semantic aliases so every component reflects the new theme */
+  --color-navy: #171614;
+  --color-navy-light: #2b2925;
+  --color-teal: #1f5e51;
+  --color-teal-dark: #17493f;
+  --color-gold: #c9974c;
+  --color-gold-soft: #f6eedf;
+
+  /* Editorial Typography Pairing */
+  --font-serif: var(--font-newsreader), Georgia, "Times New Roman", serif;
+  --font-sans: var(--font-plus-jakarta), ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: var(--font-jetbrains-mono), ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+html {
+  scroll-behavior: smooth;
+  -webkit-text-size-adjust: 100%;
+  background-color: var(--color-canvas);
+}
+
+body {
+  background-color: var(--color-canvas);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  overflow-x: hidden;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+h1,
+h2 {
+  font-family: var(--font-serif);
+  letter-spacing: -0.02em;
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-terracotta);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  *:not(.spinner-always),
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+@keyframes spin-continuous {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.spinner-always {
+  animation: spin-continuous 0.85s linear infinite !important;
+}
+
+.safe-pb {
+  padding-bottom: max(1rem, env(safe-area-inset-bottom));
+}
+
+.safe-pt {
+  padding-top: max(0.75rem, env(safe-area-inset-top));
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.editorial-grid {
+  background-image: linear-gradient(to right, rgba(23, 22, 20, 0.04) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(23, 22, 20, 0.04) 1px, transparent 1px);
+  background-size: 48px 48px;
+}
+
+@keyframes ken-burns-zoom {
+  from {
+    transform: scale(1.0);
+  }
+
+  to {
+    transform: scale(1.08);
+  }
+}
+
+@keyframes slide-progress {
+  from {
+    transform: scaleX(0);
+  }
+
+  to {
+    transform: scaleX(1);
+  }
+}
+
+@keyframes caption-rise {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-ken-burns {
+  animation: ken-burns-zoom 2.6s ease-out forwards;
+}
+
+.animate-slide-progress {
+  transform-origin: left;
+  animation: slide-progress 2s linear forwards;
+}
+
+.animate-caption-rise {
+  animation: caption-rise 0.35s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}

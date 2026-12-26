@@ -1,0 +1,68 @@
+# Dependencies
+/node_modules
+/.pnp
+.pnp.*
+.yarn/*
+
+# Next.js & build outputs
+/.next/
+/out/
+/build/
+/dist/
+/.turbo/
+/.cache/
+next-env.d.ts
+*.tsbuildinfo
+
+# Environment files & secrets (keep .env.example committed)
+.env
+.env.*
+.env*
+!.env.example
+*.pem
+*.key
+*.cert
+*.crt
+*.p12
+*.pfx
+*.secret
+/secrets/
+
+# Testing, coverage & temporary artifacts
+/coverage/
+/playwright-report/
+/test-results/
+/blob-report/
+/undefined/
+/tmp/
+/temp/
+
+# Logs & runtime
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+*.pid
+*.seed
+*.pid.lock
+.eslintcache
+
+# IDE & OS
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Deployment platforms
+.vercel
+.netlify
+
+# Local databases / dumps
+*.sqlite
+*.db
+/dump/
