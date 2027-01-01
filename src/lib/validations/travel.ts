@@ -1,8 +1,16 @@
 import { z } from "zod";
 import { cleanText } from "@/lib/security/sanitize";
+import { safeExternalUrl } from "@/lib/utils/format";
 
 const safeStr = (min: number, max: number) =>
   z.string().trim().min(min).max(max).transform((v) => cleanText(v, max));
+
+const safeHttpUrl = (max: number) =>
+  z
+    .string()
+    .trim()
+    .max(max)
+    .refine((v) => safeExternalUrl(v) !== null, "Must be a valid http(s) URL without embedded credentials.");
 
 export const BUDGET_TIERS = [
   "economy",
@@ -156,7 +164,7 @@ export const bookingIntentSchema = z.object({
   provider: safeStr(2, 80),
   quotedPrice: z.coerce.number().nonnegative().max(1_000_000),
   currency: z.string().trim().toUpperCase().regex(/^[A-Z]{3}$/).default("USD"),
-  bookingUrl: z.string().url().max(600).optional(),
+  bookingUrl: safeHttpUrl(600).optional(),
   idempotencyKey: z.string().trim().min(8).max(100),
   confirmedByUser: z.boolean().default(false),
 });
@@ -174,8 +182,8 @@ export const savedPlaceSchema = z.object({
   kind: z.enum(["destination", "hotel", "attraction", "restaurant"]),
   title: safeStr(2, 160),
   location: safeStr(2, 160),
-  imageUrl: z.string().url().max(500).optional(),
-  sourceUrl: z.string().url().max(500).optional(),
+  imageUrl: safeHttpUrl(500).optional(),
+  sourceUrl: safeHttpUrl(500).optional(),
   priceHint: z.number().nonnegative().max(1_000_000).optional(),
   currency: z.string().trim().toUpperCase().regex(/^[A-Z]{3}$/).optional(),
   notes: safeStr(0, 300).optional(),

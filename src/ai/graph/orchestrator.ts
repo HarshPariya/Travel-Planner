@@ -1,5 +1,4 @@
-import { Annotation, END, START, StateGraph } from "@langchain/langgraph";
-import { MemorySaver } from "@langchain/langgraph-checkpoint";
+import { Annotation, END, MemorySaver, START, StateGraph } from "@langchain/langgraph";
 import { MongoDBSaver } from "@langchain/langgraph-checkpoint-mongodb";
 import {
   travelPlanV1Schema,
@@ -28,7 +27,13 @@ import {
   runVerificationAgent,
   runWeatherAgent,
 } from "@/ai/agents/workers";
-import { EXECUTION_LIMITS, withTimeout, type AgentName } from "@/ai/guardrails/guard";
+import {
+  EXECUTION_LIMITS,
+  filterSafeUrls,
+  sanitizeOutputText,
+  withTimeout,
+  type AgentName,
+} from "@/ai/guardrails/guard";
 import type { TripInput } from "@/lib/validations/travel";
 import { getEnv } from "@/lib/env";
 import { getMongoClientPromise, isMongoConfigured } from "@/lib/db/mongo-client";
@@ -45,58 +50,41 @@ export interface AgentProgressPayload {
 
 export type ProgressEmitter = (event: AgentProgressPayload) => Promise<void> | void;
 
+const replace = <T>(def: () => T) => Annotation<T>({ reducer: (_, y) => y, default: def });
+const append = <T>() => Annotation<T[]>({ reducer: (x, y) => x.concat(y), default: () => [] });
+
 const TravelGraphState = Annotation.Root({
   input: Annotation<TripInput>(),
-  stepIndex: Annotation<number>({ reducer: (_, y) => y, default: () => 0 }),
-  requirements: Annotation<RequirementsData | null>({ reducer: (_, y) => y, default: () => null }),
-  destinations: Annotation<DestinationInfo[]>({ reducer: (_, y) => y, default: () => [] }),
-  transportation: Annotation<TransportOption[]>({ reducer: (_, y) => y, default: () => [] }),
-  hotels: Annotation<HotelOption[]>({ reducer: (_, y) => y, default: () => [] }),
-  attractions: Annotation<ActivityOrFood[]>({ reducer: (_, y) => y, default: () => [] }),
-  restaurants: Annotation<ActivityOrFood[]>({ reducer: (_, y) => y, default: () => [] }),
-  routes: Annotation<RouteLeg[]>({ reducer: (_, y) => y, default: () => [] }),
-  weather: Annotation<WeatherReport[]>({ reducer: (_, y) => y, default: () => [] }),
-  budget: Annotation<BudgetBreakdown | null>({ reducer: (_, y) => y, default: () => null }),
-  dailyItinerary: Annotation<ItineraryDay[]>({ reducer: (_, y) => y, default: () => [] }),
-  sources: Annotation<SourceRef[]>({ reducer: (x, y) => [...x, ...y], default: () => [] }),
-  warnings: Annotation<string[]>({ reducer: (x, y) => [...x, ...y], default: () => [] }),
-  verification: Annotation<VerificationReport | null>({ reducer: (_, y) => y, default: () => null }),
-  nextNode: Annotation<string>({ reducer: (_, y) => y, default: () => "node_requirement_analyst" }),
-  finalPlan: Annotation<TravelPlanV1 | null>({ reducer: (_, y) => y, default: () => null }),
+  requirements: replace<RequirementsData | null>(() => null),
+  destinations: replace<DestinationInfo[]>(() => []),
+  transportation: replace<TransportOption[]>(() => []),
+  hotels: replace<HotelOption[]>(() => []),
+  attractions: replace<ActivityOrFood[]>(() => []),
+  restaurants: replace<ActivityOrFood[]>(() => []),
+  routes: replace<RouteLeg[]>(() => []),
+  weather: replace<WeatherReport[]>(() => []),
+  budget: replace<BudgetBreakdown | null>(() => null),
+  dailyItinerary: replace<ItineraryDay[]>(() => []),
+  sources: append<SourceRef>(),
+  warnings: append<string>(),
+  verification: replace<VerificationReport | null>(() => null),
+  finalPlan: replace<TravelPlanV1 | null>(() => null),
 });
 
-type GraphState = typeof TravelGraphState.State;
-
-const PIPELINE_ORDER = [
-  "node_requirement_analyst",
-  "node_destination_research",
-  "node_transportation",
-  "node_hotel_research",
-  "node_activities_food",
-  "node_weather_conditions",
-  "node_maps_route",
-  "node_budget_optimizer",
-  "node_itinerary_generator",
-  "node_verification_safety",
-] as const;
-
 async function getCheckpointer() {
-  if (isMongoConfigured()) {
-    try {
-      const client = await getMongoClientPromise();
-      return new MongoDBSaver({ client, dbName: getEnv().MONGODB_DB_NAME });
-    } catch {
-      return new MemorySaver();
-    }
+  if (!isMongoConfigured()) return new MemorySaver();
+  try {
+    const client = await getMongoClientPromise();
+    return new MongoDBSaver({ client, dbName: getEnv().MONGODB_DB_NAME });
+  } catch {
+    return new MemorySaver();
   }
-  return new MemorySaver();
 }
 
 /**
- * Central LangGraph Supervisor Orchestrator coordinating all 10 specialized agents.
- * - Deterministic dependency ordering via supervisor routing.
- * - Durable checkpointing per super-step (MongoDBSaver when configured).
- * - Hard iteration limit, per-agent timeouts, user-safe progress events (no chain-of-thought leaks).
+ * LangGraph multi-agent orchestrator using parallel DAG fan-out / fan-in:
+ *   requirements -> [destinations, transport, hotels, weather] -> activities -> [routes, budget] -> itinerary -> verify -> finalize
+ * Enforces durable checkpointing, global run deadline, per-node timeouts, cancellation, and output sanitization.
  */
 export async function runTravelOrchestrator(params: {
   input: TripInput;
@@ -106,161 +94,141 @@ export async function runTravelOrchestrator(params: {
   shouldCancel?: () => Promise<boolean>;
 }): Promise<TravelPlanV1> {
   const emit: ProgressEmitter = params.onProgress ?? (() => undefined);
+  const deadline = Date.now() + EXECUTION_LIMITS.maxRunDurationMs;
 
-  async function wrap<T>(
+  async function runNode<T extends { summary: string }>(
     agent: AgentName,
     task: string,
-    fn: () => Promise<T & { summary: string }>,
+    fn: () => Promise<T>,
     timeoutMs = 35_000,
-  ): Promise<T & { summary: string }> {
+  ): Promise<T> {
     if (params.shouldCancel && (await params.shouldCancel())) {
       throw new Error("Run cancelled by user.");
     }
+    const remainingMs = Math.min(timeoutMs, deadline - Date.now());
     const startedAt = new Date();
     await emit({ agent, status: "running", task, startedAt });
     try {
-      const res = await withTimeout(fn(), timeoutMs, agent);
-      await emit({ agent, status: "completed", task, summary: res.summary, startedAt, completedAt: new Date() });
+      const res = await withTimeout(fn(), remainingMs, agent);
+      await emit({
+        agent,
+        status: "completed",
+        task,
+        summary: sanitizeOutputText(res.summary),
+        startedAt,
+        completedAt: new Date(),
+      });
       return res;
     } catch (err) {
-      const message = err instanceof Error ? err.message : "Agent execution error.";
-      await emit({ agent, status: "failed", task, error: message, startedAt, completedAt: new Date() });
+      const error = sanitizeOutputText(err instanceof Error ? err.message : "Agent execution error.");
+      await emit({ agent, status: "failed", task, error, startedAt, completedAt: new Date() });
       throw err;
     }
   }
 
-  const supervisor = (state: GraphState) => {
-    if (state.stepIndex >= EXECUTION_LIMITS.maxIterations || state.stepIndex >= PIPELINE_ORDER.length) {
-      return { nextNode: "finalize" };
-    }
-    return { nextNode: PIPELINE_ORDER[state.stepIndex]! };
-  };
-
   const graph = new StateGraph(TravelGraphState)
-    .addNode("supervisor", supervisor)
-    .addNode("node_requirement_analyst", async (state) => {
-      const res = await wrap("requirement_analyst", "Analyzing travel requirements & budget preferences", () =>
-        runRequirementAnalyst(state.input),
+    .addNode("node_requirements", async (s) => {
+      const r = await runNode("requirement_analyst", "Analyzing travel requirements & budget preferences", () =>
+        runRequirementAnalyst(s.input),
       );
-      return { requirements: res.requirements, warnings: res.warnings, stepIndex: state.stepIndex + 1 };
+      return { requirements: r.requirements, warnings: r.warnings };
     })
-    .addNode("node_destination_research", async (state) => {
-      const res = await wrap("destination_research", "Researching destinations & trusted travel sources", () =>
-        runDestinationResearch(state.requirements!),
+    .addNode("node_destinations", async (s) => {
+      const r = await runNode("destination_research", "Researching destinations & trusted travel sources", () =>
+        runDestinationResearch(s.requirements!),
       );
-      return { destinations: res.destinations, sources: res.sources, warnings: res.warnings, stepIndex: state.stepIndex + 1 };
+      return { destinations: r.destinations, sources: r.sources, warnings: r.warnings };
     })
-    .addNode("node_transportation", async (state) => {
-      const res = await wrap("transportation", "Finding flights, trains & ground transport options", () =>
-        runTransportationAgent(state.requirements!),
+    .addNode("node_transport", async (s) => {
+      const r = await runNode("transportation", "Finding flights, trains & ground transport options", () =>
+        runTransportationAgent(s.requirements!),
       );
-      return { transportation: res.options, sources: res.sources, warnings: res.warnings, stepIndex: state.stepIndex + 1 };
+      return { transportation: r.options, sources: r.sources, warnings: r.warnings };
     })
-    .addNode("node_hotel_research", async (state) => {
-      const res = await wrap(
-        "hotel_research",
-        "Finding real stays within your budget",
-        () => runHotelResearchAgent(state.requirements!),
-        42_000,
+    .addNode("node_hotels", async (s) => {
+      const r = await runNode("hotel_research", "Finding real stays within your budget", () =>
+        runHotelResearchAgent(s.requirements!), 42_000,
       );
-      return { hotels: res.hotels, sources: res.sources, warnings: res.warnings, stepIndex: state.stepIndex + 1 };
+      return { hotels: r.hotels, sources: r.sources, warnings: r.warnings };
     })
-    .addNode("node_activities_food", async (state) => {
-      const res = await wrap(
-        "activities_food",
-        "Curating attractions & restaurants near your stay",
-        () => runActivitiesFoodAgent(state.requirements!, state.hotels),
-        45_000,
+    .addNode("node_weather", async (s) => {
+      const r = await runNode("weather_conditions", "Checking weather forecasts & seasonal conditions", () =>
+        runWeatherAgent(s.requirements!),
       );
-      return {
-        attractions: res.attractions,
-        restaurants: res.restaurants,
-        sources: res.sources,
-        warnings: res.warnings,
-        stepIndex: state.stepIndex + 1,
-      };
+      return { weather: r.weather, warnings: r.warnings };
     })
-    .addNode("node_weather_conditions", async (state) => {
-      const res = await wrap("weather_conditions", "Checking weather forecasts & seasonal conditions", () =>
-        runWeatherAgent(state.requirements!),
+    .addNode("node_activities", async (s) => {
+      const r = await runNode("activities_food", "Curating attractions & restaurants near your stay", () =>
+        runActivitiesFoodAgent(s.requirements!, s.hotels), 45_000,
       );
-      return { weather: res.weather, warnings: res.warnings, stepIndex: state.stepIndex + 1 };
+      return { attractions: r.attractions, restaurants: r.restaurants, sources: r.sources, warnings: r.warnings };
     })
-    .addNode("node_maps_route", async (state) => {
-      const res = await wrap("maps_route", "Optimizing sightseeing routes & distances", () =>
-        runMapsRouteAgent(state.requirements!, state.attractions),
+    .addNode("node_routes", async (s) => {
+      const r = await runNode("maps_route", "Optimizing sightseeing routes & distances", () =>
+        runMapsRouteAgent(s.requirements!, s.attractions),
       );
-      return { routes: res.routes, warnings: res.warnings, stepIndex: state.stepIndex + 1 };
+      return { routes: r.routes, warnings: r.warnings };
     })
-    .addNode("node_budget_optimizer", async (state) => {
-      const res = await wrap("budget_optimizer", "Calculating 3-tier budget comparison", () =>
-        runBudgetAgent(state.requirements!, state.hotels, state.transportation),
+    .addNode("node_budget", async (s) => {
+      const r = await runNode("budget_optimizer", "Calculating 3-tier budget comparison", () =>
+        runBudgetAgent(s.requirements!, s.hotels, s.transportation),
       );
-      return { budget: res.budget, warnings: res.warnings, stepIndex: state.stepIndex + 1 };
+      return { budget: r.budget, warnings: r.warnings };
     })
-    .addNode("node_itinerary_generator", async (state) => {
-      const res = await wrap(
-        "itinerary_generator",
-        "Building complete day-by-day itinerary schedule",
-        () =>
-          runItineraryAgent({
-            req: state.requirements!,
-            destinations: state.destinations,
-            attractions: state.attractions,
-            restaurants: state.restaurants,
-            hotels: state.hotels,
-          }),
-        55_000,
+    .addNode("node_itinerary", async (s) => {
+      const r = await runNode("itinerary_generator", "Building complete day-by-day itinerary schedule", () =>
+        runItineraryAgent({
+          req: s.requirements!,
+          destinations: s.destinations,
+          attractions: s.attractions,
+          restaurants: s.restaurants,
+          hotels: s.hotels,
+        }), 55_000,
       );
-      return { dailyItinerary: res.days, warnings: res.warnings, stepIndex: state.stepIndex + 1 };
+      return { dailyItinerary: r.days, warnings: r.warnings };
     })
-    .addNode("node_verification_safety", async (state) => {
-      const res = await wrap("verification_safety", "Verifying sources, dates, prices & safety guardrails", () =>
+    .addNode("node_verify", async (s) => {
+      const r = await runNode("verification_safety", "Verifying sources, dates, prices & safety guardrails", () =>
         runVerificationAgent({
-          req: state.requirements!,
-          hotels: state.hotels,
-          transport: state.transportation,
-          attractions: state.attractions,
-          restaurants: state.restaurants,
-          sources: state.sources,
-          days: state.dailyItinerary,
-          warnings: state.warnings,
+          req: s.requirements!,
+          hotels: s.hotels,
+          transport: s.transportation,
+          attractions: s.attractions,
+          restaurants: s.restaurants,
+          sources: s.sources,
+          days: s.dailyItinerary,
+          warnings: s.warnings,
         }),
       );
-      return { verification: res.report, stepIndex: state.stepIndex + 1 };
+      return { verification: r.report };
     })
-    .addNode("finalize", async (state) => {
-      const dedupSources = Array.from(new Map(state.sources.map((s) => [s.url, s])).values());
-      const bookingLinks = [
-        ...state.hotels
-          .filter((h) => h.bookingUrl)
-          .slice(0, 5)
-          .map((h) => ({ label: h.name, provider: h.provider, url: h.bookingUrl!, itemType: "hotel" as const })),
-        ...state.transportation
-          .filter((t) => t.bookingUrl)
-          .slice(0, 4)
-          .map((t) => ({ label: `${t.mode}: ${t.origin} → ${t.destination}`, provider: t.provider, url: t.bookingUrl!, itemType: "transport" as const })),
-      ];
+    .addNode("node_finalize", async (s) => {
+      const safeSources = filterSafeUrls(s.sources).filter((src): src is SourceRef => Boolean(src.url));
+      const sources = Array.from(new Map(safeSources.map((src) => [src.url, src])).values());
+      const bookingLinks = filterSafeUrls([
+        ...s.hotels.filter((h) => h.bookingUrl).slice(0, 5).map((h) => ({ label: h.name, provider: h.provider, url: h.bookingUrl!, itemType: "hotel" as const })),
+        ...s.transportation.filter((t) => t.bookingUrl).slice(0, 4).map((t) => ({ label: `${t.mode}: ${t.origin} → ${t.destination}`, provider: t.provider, url: t.bookingUrl!, itemType: "transport" as const })),
+      ]).filter((b): b is { label: string; provider: string; url: string; itemType: "hotel" | "transport" } => Boolean(b.url));
 
       const plan = travelPlanV1Schema.parse({
         schemaVersion: "1.0",
         generatedAt: new Date().toISOString(),
-        tripSummary: state.requirements!.summary,
-        preferences: state.requirements!,
-        destinations: state.destinations,
-        transportation: state.transportation,
-        hotels: state.hotels,
-        attractions: state.attractions,
-        restaurants: state.restaurants,
-        routes: state.routes,
-        weather: state.weather,
-        budget: state.budget!,
-        dailyItinerary: state.dailyItinerary,
+        tripSummary: sanitizeOutputText(s.requirements!.summary),
+        preferences: s.requirements!,
+        destinations: s.destinations,
+        transportation: s.transportation,
+        hotels: s.hotels,
+        attractions: s.attractions,
+        restaurants: s.restaurants,
+        routes: s.routes,
+        weather: s.weather,
+        budget: s.budget!,
+        dailyItinerary: s.dailyItinerary,
         bookingLinks,
-        sources: dedupSources,
-        verification: state.verification!,
-        warnings: state.verification!.warnings,
-        limitations: state.verification!.limitations,
+        sources,
+        verification: s.verification!,
+        warnings: s.verification!.warnings.map(sanitizeOutputText),
+        limitations: s.verification!.limitations.map(sanitizeOutputText),
       });
 
       await emit({
@@ -272,37 +240,23 @@ export async function runTravelOrchestrator(params: {
       });
       return { finalPlan: plan };
     })
-    .addEdge(START, "supervisor")
-    .addConditionalEdges("supervisor", (s) => s.nextNode, {
-      node_requirement_analyst: "node_requirement_analyst",
-      node_destination_research: "node_destination_research",
-      node_transportation: "node_transportation",
-      node_hotel_research: "node_hotel_research",
-      node_activities_food: "node_activities_food",
-      node_weather_conditions: "node_weather_conditions",
-      node_maps_route: "node_maps_route",
-      node_budget_optimizer: "node_budget_optimizer",
-      node_itinerary_generator: "node_itinerary_generator",
-      node_verification_safety: "node_verification_safety",
-      finalize: "finalize",
-    })
-    .addEdge("node_requirement_analyst", "supervisor")
-    .addEdge("node_destination_research", "supervisor")
-    .addEdge("node_transportation", "supervisor")
-    .addEdge("node_hotel_research", "supervisor")
-    .addEdge("node_activities_food", "supervisor")
-    .addEdge("node_weather_conditions", "supervisor")
-    .addEdge("node_maps_route", "supervisor")
-    .addEdge("node_budget_optimizer", "supervisor")
-    .addEdge("node_itinerary_generator", "supervisor")
-    .addEdge("node_verification_safety", "supervisor")
-    .addEdge("finalize", END);
+    .addEdge(START, "node_requirements")
+    .addEdge("node_requirements", "node_destinations")
+    .addEdge("node_requirements", "node_transport")
+    .addEdge("node_requirements", "node_hotels")
+    .addEdge("node_requirements", "node_weather")
+    .addEdge(["node_destinations", "node_transport", "node_hotels", "node_weather"], "node_activities")
+    .addEdge("node_activities", "node_routes")
+    .addEdge("node_activities", "node_budget")
+    .addEdge(["node_routes", "node_budget"], "node_itinerary")
+    .addEdge("node_itinerary", "node_verify")
+    .addEdge("node_verify", "node_finalize")
+    .addEdge("node_finalize", END);
 
-  const checkpointer = await getCheckpointer();
-  const app = graph.compile({ checkpointer });
-  const config = { configurable: { thread_id: params.threadId }, recursionLimit: 32 };
+  const app = graph.compile({ checkpointer: await getCheckpointer() });
+  const config = { configurable: { thread_id: params.threadId }, recursionLimit: EXECUTION_LIMITS.maxIterations };
 
-  await emit({ agent: "orchestrator", status: "running", task: "Coordinating your travel specialists sequentially", startedAt: new Date() });
+  await emit({ agent: "orchestrator", status: "running", task: "Coordinating travel specialists in parallel", startedAt: new Date() });
 
   const result = params.resumeFromCheckpoint
     ? await app.invoke(null, config)

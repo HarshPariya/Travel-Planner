@@ -28,6 +28,8 @@ export async function GET(_req: Request, ctx: { params: Promise<{ tripId: string
     const user = await requireUser();
     const { tripId } = await ctx.params;
     if (!isValidObjectId(tripId)) throw new AppError("Invalid trip ID.", 400, "BAD_ID");
+    const rl = await checkRateLimit(`replan-get:${user.id}`, 30, 60_000);
+    if (!rl.allowed) throw new AppError("Too many requests.", 429, "RATE_LIMITED");
     await connectDb();
     const proposals = await Models.ReplanProposal.find({ tripId, userId: user.id, status: "pending" })
       .sort({ createdAt: -1 })
@@ -93,25 +95,36 @@ export async function PATCH(req: Request, ctx: { params: Promise<{ tripId: strin
     if (!isValidObjectId(body.proposalId)) throw new AppError("Invalid proposal ID.", 400, "BAD_ID");
 
     await connectDb();
-    const proposal = await Models.ReplanProposal.findOne({ _id: body.proposalId, tripId, userId: user.id });
-    if (!proposal) throw new AppError("Proposal not found or expired.", 404, "NOT_FOUND");
-    if (proposal.status !== "pending") throw new AppError("Proposal already processed.", 409, "CONFLICT");
+    const nextStatus = body.decision === "reject" ? "rejected" : "approved";
+    const proposal = await Models.ReplanProposal.findOneAndUpdate(
+      { _id: body.proposalId, tripId, userId: user.id, status: "pending" },
+      { $set: { status: nextStatus } },
+      { returnDocument: "after" },
+    );
+    if (!proposal) {
+      const exists = await Models.ReplanProposal.exists({ _id: body.proposalId, tripId, userId: user.id });
+      throw exists
+        ? new AppError("Proposal already processed.", 409, "CONFLICT")
+        : new AppError("Proposal not found or expired.", 404, "NOT_FOUND");
+    }
 
     if (body.decision === "reject") {
-      proposal.status = "rejected";
-      await proposal.save();
       await logAudit({ userId: user.id, action: "trip.replan.rejected", resource: "trip", resourceId: tripId, meta: { proposalId: body.proposalId } });
       return NextResponse.json({ status: "rejected" });
     }
 
-    const version = await persistPlanVersion({
-      userId: user.id,
-      tripId,
-      plan: proposal.proposedPlan as TravelPlanV1,
-      label: `Approved adjustment: ${proposal.trigger.replaceAll("_", " ")}`,
-    });
-    proposal.status = "approved";
-    await proposal.save();
+    let version: number;
+    try {
+      version = await persistPlanVersion({
+        userId: user.id,
+        tripId,
+        plan: proposal.proposedPlan as TravelPlanV1,
+        label: `Approved adjustment: ${proposal.trigger.replaceAll("_", " ")}`,
+      });
+    } catch (err) {
+      await Models.ReplanProposal.updateOne({ _id: body.proposalId, userId: user.id }, { $set: { status: "pending" } });
+      throw err;
+    }
     await logAudit({ userId: user.id, action: "trip.replan.approved", resource: "trip", resourceId: tripId, meta: { proposalId: body.proposalId, version } });
     return NextResponse.json({ status: "approved", version });
   } catch (err) {

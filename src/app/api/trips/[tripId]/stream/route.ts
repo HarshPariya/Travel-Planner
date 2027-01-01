@@ -1,5 +1,6 @@
 import { requireUser } from "@/lib/auth/session";
 import { AppError, toErrorResponse } from "@/lib/security/errors";
+import { checkRateLimit } from "@/lib/security/rate-limit";
 import { isValidObjectId } from "@/lib/security/sanitize";
 import { connectDb } from "@/lib/db/mongoose";
 import { Models } from "@/lib/db/models";
@@ -16,6 +17,8 @@ export async function GET(req: Request, ctx: { params: Promise<{ tripId: string 
     const user = await requireUser();
     const { tripId } = await ctx.params;
     if (!isValidObjectId(tripId)) throw new AppError("Invalid trip ID.", 400, "BAD_ID");
+    const rl = await checkRateLimit(`trip-stream:${user.id}`, 12, 60_000);
+    if (!rl.allowed) throw new AppError("Too many live stream connections.", 429, "RATE_LIMITED");
 
     await connectDb();
     const trip = await Models.Trip.findOne({ _id: tripId, userId: user.id }).lean();
@@ -101,7 +104,18 @@ export async function GET(req: Request, ctx: { params: Promise<{ tripId: string 
             break;
           }
 
-          await new Promise((r) => setTimeout(r, 1000));
+          await new Promise<void>((resolve) => {
+            if (closed) return resolve();
+            const onAbort = () => {
+              clearTimeout(timer);
+              resolve();
+            };
+            const timer = setTimeout(() => {
+              req.signal.removeEventListener("abort", onAbort);
+              resolve();
+            }, 1000);
+            req.signal.addEventListener("abort", onAbort, { once: true });
+          });
         }
 
         closed = true;

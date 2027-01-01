@@ -8,22 +8,35 @@ interface Bucket {
 }
 
 const memoryBuckets = new Map<string, Bucket>();
-let upstashClient: Ratelimit | null | undefined;
+const upstashLimiters = new Map<string, Ratelimit>();
+let upstashRedis: Redis | null | undefined;
 
-function getUpstash(): Ratelimit | null {
-  if (upstashClient !== undefined) return upstashClient;
-  const env = getEnv();
-  if (env.UPSTASH_REDIS_REST_URL && env.UPSTASH_REDIS_REST_TOKEN) {
-    const redis = new Redis({ url: env.UPSTASH_REDIS_REST_URL, token: env.UPSTASH_REDIS_REST_TOKEN });
-    upstashClient = new Ratelimit({ redis, limiter: Ratelimit.slidingWindow(30, "60 s"), prefix: "meridian:rl" });
-  } else {
-    upstashClient = null;
+function getUpstashLimiter(limit: number, windowMs: number): Ratelimit | null {
+  if (upstashRedis === undefined) {
+    const env = getEnv();
+    upstashRedis =
+      env.UPSTASH_REDIS_REST_URL && env.UPSTASH_REDIS_REST_TOKEN
+        ? new Redis({ url: env.UPSTASH_REDIS_REST_URL, token: env.UPSTASH_REDIS_REST_TOKEN })
+        : null;
   }
-  return upstashClient;
+  if (!upstashRedis) return null;
+
+  const windowSec = Math.max(1, Math.round(windowMs / 1000));
+  const cacheKey = `${limit}:${windowSec}`;
+  let limiter = upstashLimiters.get(cacheKey);
+  if (!limiter) {
+    limiter = new Ratelimit({
+      redis: upstashRedis,
+      limiter: Ratelimit.slidingWindow(limit, `${windowSec} s`),
+      prefix: `meridian:rl:${cacheKey}`,
+    });
+    upstashLimiters.set(cacheKey, limiter);
+  }
+  return limiter;
 }
 
 export async function checkRateLimit(key: string, limit = 30, windowMs = 60_000) {
-  const upstash = getUpstash();
+  const upstash = getUpstashLimiter(limit, windowMs);
   if (upstash) {
     const res = await upstash.limit(key);
     return { allowed: res.success, remaining: res.remaining, resetAt: res.reset };
@@ -47,5 +60,11 @@ export async function checkRateLimit(key: string, limit = 30, windowMs = 60_000)
 }
 
 export function clientIp(req: Request): string {
-  return req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || req.headers.get("x-real-ip") || "unknown";
+  return (
+    req.headers.get("x-vercel-forwarded-for")?.split(",")[0]?.trim() ||
+    req.headers.get("cf-connecting-ip")?.trim() ||
+    req.headers.get("x-real-ip")?.trim() ||
+    req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
+    "unknown"
+  );
 }

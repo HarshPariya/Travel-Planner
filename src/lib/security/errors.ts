@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { ZodError } from "zod";
+import { redactSecrets } from "@/lib/security/sanitize";
 
 export class AppError extends Error {
   constructor(
@@ -26,7 +27,10 @@ export function toErrorResponse(err: unknown) {
       { status: 400 },
     );
   }
-  console.error("[api-error]", err instanceof Error ? err.message : "Unknown error");
+  if (err instanceof RangeError) {
+    return NextResponse.json({ error: "Request payload nesting is too deep.", code: "PAYLOAD_TOO_DEEP" }, { status: 400 });
+  }
+  console.error("[api-error]", err instanceof Error ? redactSecrets(err.message) : "Unknown error");
   return NextResponse.json({ error: "An unexpected server error occurred.", code: "INTERNAL_ERROR" }, { status: 500 });
 }
 

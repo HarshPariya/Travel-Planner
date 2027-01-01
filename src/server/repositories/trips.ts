@@ -152,5 +152,8 @@ export async function deleteOwnedTrip(userId: string, tripId: string) {
     Models.AgentEvent.deleteMany({ tripId, userId }),
     Models.Conversation.deleteMany({ tripId, userId }),
     Models.BookingIntent.deleteMany({ tripId, userId }),
+    Models.Reservation.deleteMany({ tripId, userId }),
+    Models.ReplanProposal.deleteMany({ tripId, userId }),
+    Models.TripCollaborator.deleteMany({ tripId, ownerId: userId }),
   ]);
 }

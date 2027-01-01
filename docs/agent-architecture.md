@@ -2,7 +2,7 @@
 
 ## Overview
 
-Meridian uses a stateful supervisor-style LangGraph `StateGraph` (`src/ai/graph/orchestrator.ts`) backed by `MongoDBSaver` checkpointing and persistent run/event tracking in MongoDB (`agentRuns` and `agentEvents`).
+Meridian uses a parallel DAG LangGraph `StateGraph` (`src/ai/graph/orchestrator.ts`) backed by `MongoDBSaver` checkpointing (with `MemorySaver` re-exported from `@langchain/langgraph` as fallback) and persistent run/event tracking in MongoDB (`agentRuns` and `agentEvents`). Unused LangChain wrapper packages (`@langchain/groq`, direct `@langchain/core`, direct `@langchain/langgraph-checkpoint`) are removed; LLM calls go straight through `groq-sdk`.
 
 ```text
 Traveler Requirements

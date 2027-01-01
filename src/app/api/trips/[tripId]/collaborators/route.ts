@@ -19,6 +19,8 @@ export async function GET(_req: Request, ctx: { params: Promise<{ tripId: string
     const user = await requireUser();
     const { tripId } = await ctx.params;
     if (!isValidObjectId(tripId)) throw new AppError("Invalid trip ID.", 400, "BAD_ID");
+    const rl = await checkRateLimit(`collab-get:${user.id}`, 30, 60_000);
+    if (!rl.allowed) throw new AppError("Too many requests.", 429, "RATE_LIMITED");
     await connectDb();
     const trip = await Models.Trip.findOne({ _id: tripId, userId: user.id }).select("_id").lean();
     if (!trip) throw new AppError("Trip not found.", 404, "NOT_FOUND");
@@ -58,6 +60,8 @@ export async function DELETE(req: Request, ctx: { params: Promise<{ tripId: stri
     const user = await requireUser();
     const { tripId } = await ctx.params;
     if (!isValidObjectId(tripId)) throw new AppError("Invalid trip ID.", 400, "BAD_ID");
+    const rl = await checkRateLimit(`collab-del:${user.id}`, 15, 60_000);
+    if (!rl.allowed) throw new AppError("Too many requests.", 429, "RATE_LIMITED");
     const id = new URL(req.url).searchParams.get("id") ?? "";
     if (!isValidObjectId(id)) throw new AppError("Invalid collaborator ID.", 400, "BAD_ID");
     await connectDb();

@@ -10,9 +10,15 @@ function buildConfig(): NextAuthConfig {
   const hasGoogle = Boolean(env.AUTH_GOOGLE_ID && env.AUTH_GOOGLE_SECRET);
   const useDbAdapter = isMongoConfigured();
 
+  const isProd = env.NODE_ENV === "production";
+  // Never allow a predictable fallback secret in production (prevents cookie/session forgery).
+  if (isProd && (!env.AUTH_SECRET || env.AUTH_SECRET.length < 16)) {
+    throw new Error("AUTH_SECRET (>= 16 chars) must be configured in production.");
+  }
+
   return {
     trustHost: true,
-    secret: env.AUTH_SECRET || "dev-only-missing-auth-secret-set-env-in-production",
+    secret: env.AUTH_SECRET || "dev-only-local-auth-secret-not-for-production",
     // Lazy client factory prevents unhandled rejection during module load / cold start
     adapter: useDbAdapter
       ? MongoDBAdapter((() => getMongoClientPromise()) as never, { databaseName: env.MONGODB_DB_NAME })

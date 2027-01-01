@@ -11,6 +11,8 @@ export async function GET(_req: Request, ctx: { params: Promise<{ tripId: string
   try {
     const user = await requireUser();
     const { tripId } = await ctx.params;
+    const rl = await checkRateLimit(`trip-get:${user.id}`, 60, 60_000);
+    if (!rl.allowed) throw new AppError("Too many requests. Please wait a moment.", 429, "RATE_LIMITED");
     const owned = await getOwnedTrip(user.id, tripId);
     await connectDb();
     const [events, messages, bookingIntents] = await Promise.all([

@@ -13,7 +13,9 @@ export async function GET() {
     if (!rl.allowed) throw new AppError("Too many export requests. Please wait a minute.", 429, "RATE_LIMITED");
     await connectDb();
     const [profile, trips, preferences, itineraries, savedPlaces, conversations, bookingIntents] = await Promise.all([
-      Models.User.findById(user.id).select("-__v").lean(),
+      Models.User.findById(user.id)
+        .select("name email image role onboarded homeCity preferredCurrency preferredTravelStyle dietaryNotes createdAt")
+        .lean(),
       Models.Trip.find({ userId: user.id }).lean(),
       Models.TripPreference.find({ userId: user.id }).lean(),
       Models.Itinerary.find({ userId: user.id }).lean(),

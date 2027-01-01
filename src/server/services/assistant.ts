@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { generateStructuredJson, isGroqConfigured } from "@/server/integrations/groq";
-import { detectPromptInjection, fenceUntrustedData } from "@/lib/security/sanitize";
+import { detectPromptInjection, fenceUntrustedData, redactSecrets } from "@/lib/security/sanitize";
 import { runActivitiesFoodAgent, runBudgetAgent, runItineraryAgent, runVerificationAgent } from "@/ai/agents/workers";
 import { getOwnedTrip, persistPlanVersion } from "@/server/repositories/trips";
 import { Models } from "@/lib/db/models";
@@ -296,14 +296,16 @@ export async function handleAssistantMessage(params: { userId: string; tripId: s
     });
   }
 
+  const safeReply = redactSecrets(parsedIntent.reply);
+
   await Models.Conversation.create({
     tripId: params.tripId,
     userId: params.userId,
     role: "assistant",
-    content: parsedIntent.reply,
+    content: safeReply,
     appliedVersion: appliedVersion ?? undefined,
     scopedAgents,
   });
 
-  return { reply: parsedIntent.reply, appliedVersion, scopedAgents };
+  return { reply: safeReply, appliedVersion, scopedAgents };
 }

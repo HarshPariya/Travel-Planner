@@ -1,4 +1,4 @@
-import { detectPromptInjection, fenceUntrustedData } from "@/lib/security/sanitize";
+import { detectPromptInjection, fenceUntrustedData, redactSecrets } from "@/lib/security/sanitize";
 import { safeExternalUrl } from "@/lib/utils/format";
 
 export type AgentName =
@@ -54,10 +54,12 @@ export function assertToolAllowed(agent: AgentName, tool: ToolName) {
 
 export function sanitizeAgentContext(label: string, raw: string): { safe: string; flagged: boolean } {
   const detection = detectPromptInjection(raw);
-  return {
-    safe: fenceUntrustedData(label, raw, 3200),
-    flagged: detection.flagged,
-  };
+  return { safe: fenceUntrustedData(label, raw, 3200), flagged: detection.flagged };
+}
+
+/** Redact accidental API keys, tokens, or connection strings from LLM/agent outputs. */
+export function sanitizeOutputText(raw: string): string {
+  return redactSecrets(raw);
 }
 
 /** Validate URLs returned by tools/LLMs; drops javascript:, data:, or malformed links. */
@@ -71,6 +73,7 @@ export function filterSafeUrls<T extends { url?: string; bookingUrl?: string; so
 }
 
 export function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  if (ms <= 0) return Promise.reject(new Error(`${label} exceeded execution deadline`));
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
     promise.then(
